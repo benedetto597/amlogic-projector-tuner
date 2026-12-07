@@ -1,72 +1,174 @@
-# amlogic-projector-tuner
+# Amlogic Projector Tuner
 
-Desktop tray app and CLI to reduce HDMI-in input latency on Amlogic-based Android TV projectors over **ADB Wireless Debugging** (TLS + pairing code).
+![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-## What it does
+Desktop system-tray app and CLI to reduce HDMI-in input latency on Amlogic-based Android TV projectors over **ADB Wireless Debugging** (TLS + 6-digit pairing code). Built with Python standard-library `tkinter`, optional `pystray`/`Pillow` tray integration, and a fully mockable ADB subprocess layer (`shell=False`) with an optional, event-driven on-device boot service.
 
-Many budget Amlogic Android TV projectors apply an A/V sync buffer and video noise-reduction filters to the HDMI input, adding noticeable input lag for gaming or desktop use. Over wireless ADB, `amlogic-projector-tuner` lets you:
+## Overview
 
-- Discover and connect to the projector via mDNS (`_adb-tls-connect._tcp`).
-- Pair once using Android's 6-digit Wireless Debugging pairing code.
-- Inspect live status: connection state, HDMI resolution/refresh rate, optional boot service status, sync delay (`hdmin_delay_duration`), DNR, NR2, and low-latency flag.
-- Apply low-latency game tweaks (`dnr_en=N`, `nr2_en=0`, `use_low_latency=0`, `hdmin_delay_duration=0`) or restore default image processing parameters.
-- Start/stop the optional `gamemode` init service.
-- Open the hidden Amlogic picture mode menu (`com.droidlogic.tv.settings/.pqsettings.PictureModeActivity`).
+Many budget Amlogic Android TV projectors apply an audio/video sync buffer (`/sys/class/video/hdmin_delay_duration`) and video noise-reduction filters (`dnr_en`, `nr2_en`) to the HDMI input, adding noticeable input lag for gaming and desktop use.
 
-## Requirements
+`amlogic-projector-tuner` connects to the projector over Android's TLS-encrypted wireless ADB interface so you can inspect live HDMI and video-pipeline telemetry, zero out the HDMI-in sync buffer and disable noise reduction at runtime, restore stock image processing on demand, and control an optional `logcat`-driven boot service (`device/`) that re-applies game mode whenever the HDMI input tunes or changes signal.
 
-- **Python >= 3.11** (with `tkinter`, included in standard Windows/macOS installers).
-- **Android Platform-Tools (`adb`)** available on `PATH`, installed in `%LOCALAPPDATA%\Android\platform-tools\adb.exe` (Windows) or `~/Android/Sdk/platform-tools/adb` (Linux/macOS), or configured via `adb_path` in the user config file.
-- Optional: `pystray` and `Pillow` for the system tray icon (installed by default with the package; without them, the GUI still works and closes normally).
+## Features
 
-## Installation
+- **One-time ADB TLS pairing:** Pair via Android Wireless Debugging's 6-digit pairing code from the GUI (`Pair…` dialog with address and 6-digit validation) or `projector-tuner pair`.
+- **Resilient mDNS discovery & fallback connect:** Queries `adb mdns services` for `_adb-tls-connect._tcp` (up to 3 attempts, 1 s apart), falling back to an already-connected network serial and then to `last_address` saved in user config.
+- **Live projector telemetry:** Runs a single shell probe (`STATUS_SCRIPT`) to read connection state, HDMI resolution and refresh rate (`/sys/class/hdmirx/hdmirx0/info`), optional `gamemode` service state (`init.svc.gamemode`), sync delay in ms, DNR, NR2, and `use_low_latency`. Supports text and `--json` output.
+- **Runtime low-latency tweaks & clean restore:** Applies `dnr_en=N`, `nr2_en=0`, `use_low_latency=0`, and `hdmin_delay_duration=0` in sysfs/RAM without touching flash storage, or restores `dnr_en=Y`, `nr2_en=1`, and `use_low_latency=0`.
+- **Desktop GUI with optional system tray:** Responsive `tkinter`/`ttk` window that runs every ADB operation on a background daemon thread (`root.after` UI marshalling), disables buttons while busy, and minimizes to a Pillow-generated `pystray` tray icon (**Show**, **Connect**, **Apply game tweaks**, **Quit**) when installed.
+- **Hidden Amlogic menu & boot service control:** Opens `com.droidlogic.tv.settings/.pqsettings.PictureModeActivity` and starts/stops the optional `gamemode` Android `init` service.
+- **Event-driven on-device boot service (`device/`):** Optional `gamemode.rc` + `gamemode.sh` blocks on `logcat` (`0%` idle CPU) and re-applies low-latency parameters on `doTune` and `onVideoAvailable` HDMI events.
+
+## Architecture
+
+Every GUI action and CLI subcommand delegates to `Projector` and `AdbClient`, which executes `adb` via an injectable `Runner` callable (`subprocess.run` with explicit argument lists and a 15 s timeout).
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant App as projector-tuner GUI / CLI
+    participant ADB as AdbClient subprocess
+    participant Proj as Amlogic Projector
+
+    rect rgb(240, 248, 255)
+        Note over User,Proj: 1. One-time ADB Wireless Debugging pairing
+        User->>App: pair address + 6-digit code
+        App->>ADB: adb pair host:pair-port code
+        ADB->>Proj: TLS pairing handshake _adb-tls-pairing._tcp
+        Proj-->>ADB: Successfully paired
+        ADB-->>App: Paired
+    end
+
+    rect rgb(240, 255, 244)
+        Note over User,Proj: 2. mDNS discovery & connection
+        User->>App: connect or Discover & Connect
+        App->>ADB: adb mdns services (up to 3x, 1s apart)
+        ADB-->>App: _adb-tls-connect._tcp host:port
+        App->>ADB: adb connect host:port
+        ADB->>Proj: TLS ADB session
+        App->>App: Persist last_address & device_name in config.json
+    end
+
+    rect rgb(255, 250, 240)
+        Note over User,Proj: 3. Apply low-latency sysfs settings
+        User->>App: apply or Apply game tweaks
+        App->>ADB: adb -s serial shell apply_tweaks_script
+        ADB->>Proj: Write dnr_en=N, nr2_en=0, use_low_latency=0<br/>Write hdmin_delay_duration=0
+        Proj-->>ADB: exit 0
+    end
+
+    rect rgb(248, 245, 255)
+        Note over User,Proj: 4. Verify live status or revert to defaults
+        App->>ADB: adb -s serial shell STATUS_SCRIPT
+        ADB->>Proj: Read hdmirx0/info, hdmin_delay_duration,<br/>dnr_en, nr2_en, use_low_latency, init.svc.gamemode
+        Proj-->>App: Parsed Status (HDMI, delay ms, filters, service)
+        opt Revert image processing
+            User->>App: restore or Restore defaults
+            App->>ADB: adb -s serial shell restore_defaults_script
+            ADB->>Proj: Write dnr_en=Y, nr2_en=1, use_low_latency=0
+            Proj-->>ADB: exit 0 (sync delay resets on next HDMI open)
+        end
+    end
+```
+
+### What the code changes on the projector
+
+| Sysfs / Android interface | `apply` (runtime) | `restore` (runtime) | `device/gamemode.sh` (boot service) | Purpose |
+|---|---|---|---|---|
+| `/sys/class/video/hdmin_delay_duration` | `0` | *(recomputed on next HDMI open)* | `0` | Removes the HDMI-in A/V sync delay buffer |
+| `/sys/module/aml_media/parameters/dnr_en` | `N` | `Y` | `N` | Disables/restores Digital Noise Reduction |
+| `/sys/module/aml_media/parameters/nr2_en` | `0` | `1` | `0` | Disables/restores secondary noise reduction (NR2) |
+| `/sys/module/aml_media/parameters/use_low_latency` | `0` | `0` | *(untouched)* | Kept at `0` because `1` causes screen tearing on tested units |
+| `/sys/module/aml_media/parameters/game_mode` | *(untouched)* | *(untouched)* | `2` | Enables Amlogic kernel game mode on HDMI tune |
+| `/sys/module/aml_media/parameters/vdin_pc_mode` | *(untouched)* | *(untouched)* | `1` | Enables video-in PC mode on HDMI tune |
+| `/sys/class/hdmirx/hdmirx0/info` | *(read-only)* | *(read-only)* | *(untouched)* | Reports `Hactive`, `Vactive`, and `Frame Rate` (`status`) |
+| `com.droidlogic.tv.settings/.pqsettings.PictureModeActivity` | *(via `picture-menu`)* | — | — | Opens the hidden Amlogic picture mode menu |
+
+### Connection fallback order
+
+When `ADDRESS` is omitted in `connect` (or via **Discover & Connect** in the GUI), `connect_projector()` resolves the target in order:
+
+1. Retry `adb mdns services` for `_adb-tls-connect._tcp` up to 3 times (1 s apart) and connect to the first discovered service.
+2. Reuse an already-connected network serial (`host:port`) from `adb devices` (preferring `last_address` if present; ignoring USB-only serials).
+3. Attempt `adb connect` to `last_address` stored in `config.json`.
+
+Status and action commands (`status`, `apply`, `restore`, `service`, `picture-menu`) use `resolve_serial()`, which honors `-s`/`--serial`, then prefers an already-connected device (favoring the active GUI serial or `last_address`), and finally reconnects to `last_address`.
+
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| Language | Python 3.11+ |
+| Desktop UI | `tkinter` / `ttk` (Python standard library) |
+| System tray (optional) | `pystray` >= 0.19, `Pillow` >= 10 |
+| Device transport | Android Platform-Tools (`adb`) over TLS Wireless Debugging & mDNS |
+| On-device boot service (optional) | Android `init` (`.rc`) + POSIX shell (`/system/bin/sh`) + `logcat` |
+| Packaging & testing | `setuptools` (`pyproject.toml`), `pytest` >= 8 |
+
+## Getting started
+
+### Prerequisites
+
+- **Python >= 3.11** with `tkinter` (bundled with standard Windows/macOS installers; on Debian/Ubuntu install `python3-tk`).
+- **Android Platform-Tools (`adb`)** on `PATH`, installed in a standard SDK folder, or pointed to by `adb_path` in `config.json` (or `--adb PATH`).
+- A projector and PC on the same local network with **Wireless debugging** enabled.
+
+### Installation
 
 ```bash
+git clone https://github.com/benedetto597/amlogic-projector-tuner.git
+cd amlogic-projector-tuner
+python -m venv .venv
+source .venv/bin/activate          # Windows (PowerShell): .venv\Scripts\Activate.ps1
 pip install .
 ```
 
-For development and running tests:
+For development and running the test suite:
 
 ```bash
 pip install -e ".[dev]"
-pytest
 ```
 
-## Enabling Wireless Debugging on the projector
+### Enable Wireless Debugging on the projector
 
-Android TV projectors often hide the standard Android Developer Options behind a custom launcher:
+Many Android TV projectors hide stock Android Developer Options behind a custom launcher:
 
 1. Open **Settings → About** and click **Build** 7 times until Developer Options are enabled.
-2. If **Developer options** does not appear in the projector's stock settings menu, install **Activity Launcher** on the projector, open it, find **`com.android.tv.settings`** (Android TV Settings), and launch the **Developer options** activity.
-3. Inside Developer Options, enable **Wireless debugging** (make sure the projector and your PC are on the same local network).
+2. If **Developer options** does not appear in the projector's stock menu, install **Activity Launcher** on the projector, find **`com.android.tv.settings`** (Android TV Settings), and launch the **Developer options** activity.
+3. Inside Developer Options, enable **Wireless debugging**.
 
-## Pairing (one-time setup)
+### One-time pairing
 
 1. On the projector, open **Developer options → Wireless debugging → Pair device with pairing code**.
-2. Note the pairing **IP:port** (for example `192.168.1.50:37002`) and the **6-digit pairing code**.
-3. Pair using either the GUI (**Pair…** button) or the CLI:
+2. Note the pairing **IP:port** and **6-digit code** displayed on screen.
+3. Pair via the GUI (**Pair…** button) or CLI:
 
 ```bash
-projector-tuner pair 192.168.1.50:37002 123456
+projector-tuner pair <projector-ip>:<pairing-port> <6-digit-code>
 ```
 
-After pairing succeeds, connect using **Discover & Connect** in the GUI or `projector-tuner connect` in the CLI.
+After pairing succeeds, click **Discover & Connect** in the GUI or run `projector-tuner connect`.
 
 ## Usage
 
-### GUI
+### Desktop GUI & system tray
 
-Launch the desktop window (default when no subcommand is passed):
+Launch the desktop window (default when no subcommand is given):
 
 ```bash
 projector-tuner
 # or
 python -m projector_tuner
+# or explicitly
+projector-tuner gui
 ```
 
-- All ADB operations run in a background worker thread so the window stays responsive.
-- Action buttons are disabled while a command is in progress and errors appear in the bottom status bar.
-- When `pystray` and `Pillow` are installed, closing the window minimizes it to the system tray (menu: **Show**, **Connect**, **Apply game tweaks**, **Quit**).
+- On startup, the app runs a background ADB check and populates the **Projector Status** panel (Connection, HDMI, Service, Sync delay, DNR, NR2, Low latency).
+- All ADB calls execute on a daemon worker thread so the window never freezes; buttons stay disabled while a command is running and errors display in the bottom status bar.
+- When `pystray` and `Pillow` are available, closing the window minimizes it to the system tray (**Show**, **Connect**, **Apply game tweaks**, **Quit**). Without `pystray`, closing the window exits normally.
 
 ### CLI
 
@@ -74,22 +176,22 @@ python -m projector_tuner
 # Discover wireless ADB devices on the LAN via mDNS
 projector-tuner discover
 
-# Pair with a 6-digit code
-projector-tuner pair 192.168.1.50:37002 123456
+# Pair with a 6-digit Wireless Debugging code
+projector-tuner pair <projector-ip>:<pairing-port> <6-digit-code>
 
 # Auto-discover and connect (or specify host:port explicitly)
 projector-tuner connect
-projector-tuner connect 192.168.1.50:37001
+projector-tuner connect <projector-ip>:<connect-port>
 
-# Inspect status (text or JSON)
+# Inspect live projector status (plain text or JSON)
 projector-tuner status
 projector-tuner status --json
 
-# Apply game tweaks or restore defaults
+# Apply low-latency game tweaks or restore defaults
 projector-tuner apply
 projector-tuner restore
 
-# Control the optional gamemode boot service
+# Start or stop the optional gamemode boot service
 projector-tuner service start
 projector-tuner service stop
 
@@ -97,76 +199,109 @@ projector-tuner service stop
 projector-tuner picture-menu
 ```
 
-When `ADDRESS` is omitted (or via **Discover & Connect** in the GUI), the app retries mDNS discovery up to 3 times (1 s apart), falls back to an already-connected network ADB device if present, and finally tries `last_address` from `config.json`. Status and action commands likewise prefer a connected device and fall back to `last_address`.
+Global options: `--adb PATH` overrides the `adb` binary location, `--version` prints the package version, and `-s SERIAL` / `--serial SERIAL` targets a specific ADB device on status and action subcommands. All commands exit `0` on success and `1` on failure.
 
-Local connection state (`adb_path`, `last_address`, `device_name`) is stored outside the repository in:
+## Configuration
 
-- Windows: `%APPDATA%\amlogic-projector-tuner\config.json`
-- Linux / macOS: `~/.config/amlogic-projector-tuner/config.json`
+Local connection state is stored outside the repository in a user-level JSON file:
 
-## Optional boot service (`device/`)
+- **Windows:** `%APPDATA%\amlogic-projector-tuner\config.json`
+- **Linux / macOS:** `~/.config/amlogic-projector-tuner/config.json`
 
-Tweaks applied over ADB live in sysfs/RAM and reset when the projector reboots or switches HDMI inputs. The `device/` directory contains an optional, event-driven init service (`gamemode.sh` + `gamemode.rc`) that waits on `logcat` (0% idle CPU) and re-applies game mode parameters whenever the HDMI input tunes or signal changes.
+| Key | Type | Purpose |
+|---|---|---|
+| `adb_path` | `string` | Optional explicit path to the `adb` executable (checked before `PATH` and SDK defaults) |
+| `last_address` | `string` | Last successfully connected `host:port` serial, used as a fallback if mDNS is empty |
+| `device_name` | `string` | mDNS service name captured during discovery, displayed in the GUI and CLI connect output |
+
+If `adb_path` is not set (and `--adb` is not passed), `find_adb()` checks `PATH`, then `%LOCALAPPDATA%\Android\platform-tools\adb.exe` and `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe` on Windows, or `~/Android/Sdk/platform-tools/adb` on Linux/macOS. Missing or malformed `config.json` files are treated as `{}`.
+
+## Optional boot service
+
+Runtime tweaks applied from the desktop app live in sysfs/RAM and reset when the projector reboots or switches HDMI inputs. The `device/` directory provides an optional, event-driven Android `init` service (`gamemode.rc` + `gamemode.sh`) that blocks on `logcat` (`TunableTvView:D`, `DroidLogicTvInputService:D`, `0%` idle CPU) and re-applies low-latency settings in three staggered passes (`2 s`, `5 s`, `11 s`) whenever `doTune` or `onVideoAvailable` fires.
 
 ### Installing via `adb remount` overlay (reversible)
 
-> Only do this on builds where `adb root` / `adb remount` is supported and you understand the risks below.
+> Only install this on builds where `adb root` / `adb remount` is supported and you accept the risks noted under [Security](#security).
 
 ```bash
 # 1. Connect to the projector
-adb connect 192.168.1.50:37001
+adb connect <projector-ip>:<connect-port>
 
 # 2. Enable overlayfs remount (may require one reboot the first time)
-adb -s 192.168.1.50:37001 remount
+adb -s <projector-ip>:<connect-port> remount
 
 # 3. Push the script and init service definition
-adb -s 192.168.1.50:37001 push device/gamemode.sh /vendor/bin/gamemode.sh
-adb -s 192.168.1.50:37001 push device/gamemode.rc /vendor/etc/init/gamemode.rc
+adb -s <projector-ip>:<connect-port> push device/gamemode.sh /vendor/bin/gamemode.sh
+adb -s <projector-ip>:<connect-port> push device/gamemode.rc /vendor/etc/init/gamemode.rc
 
-# 4. Set permissions and SELinux context
-adb -s 192.168.1.50:37001 shell "chmod 0755 /vendor/bin/gamemode.sh && chmod 0644 /vendor/etc/init/gamemode.rc"
+# 4. Set permissions
+adb -s <projector-ip>:<connect-port> shell "chmod 0755 /vendor/bin/gamemode.sh && chmod 0644 /vendor/etc/init/gamemode.rc"
 
-# 5. Reboot to start the service automatically
-adb -s 192.168.1.50:37001 reboot
+# 5. Reboot to start the service automatically on sys.boot_completed=1
+adb -s <projector-ip>:<connect-port> reboot
 ```
 
 ### Reverting / uninstalling
 
-- **Temporarily stop:** `projector-tuner service stop` (or `adb shell stop gamemode`).
-- **Remove the files:** run `adb remount`, delete `/vendor/bin/gamemode.sh` and `/vendor/etc/init/gamemode.rc`, then reboot.
-- Because `adb remount` writes to an overlay on modern Android builds, removing the files (or re-enabling verity with `adb enable-verity`) restores the original vendor partition cleanly.
+- **Temporarily stop:** `projector-tuner service stop` (runs `stop gamemode`).
+- **Remove completely:** run `adb remount`, delete `/vendor/bin/gamemode.sh` and `/vendor/etc/init/gamemode.rc`, then reboot. Because `adb remount` writes to an overlay on modern Android builds, removing those files (or running `adb enable-verity`) cleanly restores the original `/vendor` partition.
 
-## Safety and risk notes
+## Security
 
-- **Root ADB shell required:** Writing to `/sys/module/aml_media/parameters/*` and `/sys/class/video/hdmin_delay_duration` requires root privileges (present by default on many Amlogic `userdebug` projector firmwares). On locked `user` builds, status reads may partially work while writes will fail harmlessly.
-- **No `use_low_latency=1`:** Enabling `use_low_latency=1` causes screen tearing on tested units, so this tool only reports its value and forces it to `0` when applying tweaks.
-- **Runtime tweaks are temporary:** Using **Apply game tweaks** / **Restore defaults** only modifies runtime sysfs parameters and does not modify flash storage.
-- **Boot service uses `adb remount`:** Modifying `/vendor` via `adb remount` overlay can affect OTA updates if left active. Keep backups and proceed at your own risk.
+- **TLS-authenticated ADB pairing:** Pairing uses Android Wireless Debugging's built-in TLS pairing flow (`adb pair <host:port> <6-digit-code>`). The 6-digit pairing code is ephemeral, never persisted to disk, and only forwarded to the local `adb` binary; `config.json` stores only `adb_path`, `last_address`, and `device_name` outside the repository.
+- **No host shell injection:** `default_runner()` invokes `adb` with an explicit argument list (`subprocess.run(args, ...)` without `shell=True`) and `CREATE_NO_WINDOW` on Windows.
+- **Root ADB shell requirement:** Writing to `/sys/module/aml_media/parameters/*` and `/sys/class/video/hdmin_delay_duration` requires root privileges (often enabled by default on Amlogic `userdebug` projector firmwares). On locked `user` builds, status reads may partially succeed while writes fail harmlessly with exit code `1`. Keep Wireless Debugging restricted to trusted local networks.
+- **Runtime vs. persistent modifications:** `apply` and `restore` modify only volatile sysfs parameters in RAM and never write to flash. Installing the optional `device/` boot service via `adb remount` modifies `/vendor` through an overlay, which can interfere with OTA updates while active.
+- **Tearing guardrail:** Enabling `use_low_latency=1` caused screen tearing on tested units, so the tool only reports its value and explicitly forces `0` in both `apply` and `restore`.
+
+## Testing
+
+All ADB interactions go through an injectable `Runner`, so the full suite runs offline with no projector attached:
+
+```bash
+pytest
+```
+
+The 22 tests across `tests/test_core.py` and `tests_extra/test_connect.py` cover:
+
+- `adb mdns services` parsing, TLS pairing/connect/disconnect/devices detection, and failure handling.
+- Resilient `connect_projector()` retries (3 attempts, 1 s backoff), connected network-serial reuse, USB-serial skipping, and `last_address` fallback.
+- `resolve_serial()` precedence and explicit `-s` overrides.
+- `STATUS_SCRIPT` parsing (full, partial, malformed, and zero-resolution HDMI output) and shell script builders.
+- `config.json` roundtrip and corrupt-file recovery.
+- Headless importability of `projector_tuner.gui` without an active display.
+
+## Project structure
+
+```text
+amlogic-projector-tuner/
+├── src/projector_tuner/
+│   ├── __init__.py          Package version (0.1.0)
+│   ├── __main__.py          Entry point for `python -m projector_tuner`
+│   ├── adb.py               ADB subprocess runner, mDNS discovery, pairing, connect & serial fallbacks
+│   ├── device.py            Sysfs status probe/parser, tweak/restore/service/menu scripts, Projector class
+│   ├── config.py            Cross-platform user config.json load/save outside the repo
+│   ├── cli.py               argparse CLI (`projector-tuner`) with text and JSON status output
+│   └── gui.py               Tkinter/ttk window, background worker thread, optional pystray tray icon
+├── device/
+│   ├── gamemode.rc          Optional Android init service definition (starts on sys.boot_completed=1)
+│   └── gamemode.sh          Event-driven logcat listener that re-applies low-latency params on HDMI tune
+├── tests/
+│   └── test_core.py         Core unit tests (mDNS, AdbClient, status parser, scripts, config, headless GUI)
+├── tests_extra/
+│   └── test_connect.py      Resilient connect retry and serial-resolution fallback tests
+├── pyproject.toml           Package metadata, dependencies, `projector-tuner` console script, pytest config
+├── SPEC.md                  Original v0.1 technical specification
+└── LICENSE                  MIT License
+```
+
+## Roadmap
+
+- Add a GitHub Actions CI workflow running `pytest` across Python 3.11–3.13 on Windows and Linux.
+- Support selecting among multiple discovered projectors in the GUI when more than one `_adb-tls-connect._tcp` device is on the LAN.
+- Package a standalone Windows executable (PyInstaller / Nuitka) with optional bundled `adb` detection wizard.
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
-
----
-
-## Español
-
-Aplicación de escritorio (bandeja del sistema + CLI) para reducir la latencia de entrada HDMI en proyectores Android TV con SoC Amlogic usando **depuración inalámbrica ADB** (TLS + código de emparejamiento).
-
-### Inicio rápido
-
-1. **Activar depuración inalámbrica:** en el proyector, habilita las *Opciones de desarrollador* (7 pulsaciones en *Compilación*). Si el menú está oculto, instala **Activity Launcher** y abre las opciones de desarrollador de `com.android.tv.settings`. Activa **Depuración inalámbrica**.
-2. **Emparejar una sola vez:** abre *Vincular dispositivo con código de vinculación* en el proyector y ejecuta:
-   ```bash
-   projector-tuner pair 192.168.1.50:37002 123456
-   ```
-3. **Usar la app o la CLI:**
-   ```bash
-   projector-tuner              # Abre la interfaz gráfica
-   projector-tuner connect      # Descubre por mDNS y conecta
-   projector-tuner status       # Muestra estado HDMI, retardo y filtros
-   projector-tuner apply        # Aplica ajustes de baja latencia
-   projector-tuner restore      # Restaura los valores por defecto
-   ```
-
-Los ajustes aplicados desde la app son temporales en memoria (se reinician al apagar el proyector). Si deseas aplicarlos automáticamente al abrir la entrada HDMI, consulta la sección **Optional boot service (`device/`)** arriba para instalar el servicio reversible `gamemode`.
+[MIT](LICENSE) © 2026 Edgar Benedetto
