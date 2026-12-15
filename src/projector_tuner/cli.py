@@ -15,6 +15,11 @@ from projector_tuner import __version__
 from projector_tuner.adb import (
     AdbClient,
     AdbNotFound,
+    ConnectOutcome,
+    MacFinder,
+    MacLookup,
+    PortScanner,
+    ProgressCallback,
     connect_projector,
     discover_tls_with_retry,
     find_adb,
@@ -23,6 +28,11 @@ from projector_tuner.adb import (
 )
 from projector_tuner.config import load_config, save_config
 from projector_tuner.device import Projector, Status
+from projector_tuner.netscan import find_ip_by_mac, mac_for_ip, scan_open_ports
+
+
+def _cli_progress(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
 
 
 def _make_client(cfg: dict[str, Any], adb_override: str | None = None) -> AdbClient:
@@ -35,8 +45,23 @@ def _resolve_serial(
     client: AdbClient,
     cfg: dict[str, Any],
     serial: str | None = None,
+    *,
+    scanner: PortScanner = scan_open_ports,
+    mac_finder: MacFinder = find_ip_by_mac,
+    mac_lookup: MacLookup = mac_for_ip,
+    on_progress: ProgressCallback | None = _cli_progress,
+    on_connected: Callable[[ConnectOutcome], None] | None = None,
 ) -> str | None:
-    return resolve_serial(client, cfg, serial)
+    return resolve_serial(
+        client,
+        cfg,
+        serial,
+        scanner=scanner,
+        mac_finder=mac_finder,
+        mac_lookup=mac_lookup,
+        on_progress=on_progress,
+        on_connected=on_connected,
+    )
 
 
 def _fmt_bool(value: bool | None, true_label: str = "on", false_label: str = "off") -> str:
@@ -84,6 +109,11 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="ADDRESS",
         nargs="?",
         help="Optional connect host:port (e.g. 192.168.1.50:37001)",
+    )
+    p_connect.add_argument(
+        "--host",
+        metavar="HOST",
+        help="Scan a specific host/IP for its wireless debugging port",
     )
 
     p_status = sub.add_parser("status", help="Read current projector status")
@@ -135,16 +165,40 @@ def _cmd_connect(
     cfg: dict[str, Any],
     address: str | None,
     *,
+    host: str | None = None,
     config_file: Path | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    scanner: PortScanner = scan_open_ports,
+    mac_finder: MacFinder = find_ip_by_mac,
+    mac_lookup: MacLookup = mac_for_ip,
+    on_progress: ProgressCallback | None = _cli_progress,
 ) -> int:
+    if address is not None and host is not None:
+        print("Error: specify either ADDRESS or --host, not both.", file=sys.stderr)
+        return 1
+
     try:
-        outcome = connect_projector(client, cfg, address, sleep=sleep)
+        outcome = connect_projector(
+            client,
+            cfg,
+            address,
+            host=host,
+            sleep=sleep,
+            scanner=scanner,
+            mac_finder=mac_finder,
+            mac_lookup=mac_lookup,
+            on_progress=on_progress,
+        )
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    updated = merge_connection_config(cfg, outcome.serial, outcome.device_name)
+    updated = merge_connection_config(
+        cfg,
+        outcome.serial,
+        outcome.device_name,
+        outcome.device_mac,
+    )
     save_config(updated, config_file)
 
     label = f"{outcome.device_name} ({outcome.serial})" if outcome.device_name else outcome.serial
@@ -156,8 +210,34 @@ def _require_projector(
     client: AdbClient,
     cfg: dict[str, Any],
     serial_arg: str | None,
+    *,
+    config_file: Path | None = None,
+    scanner: PortScanner = scan_open_ports,
+    mac_finder: MacFinder = find_ip_by_mac,
+    mac_lookup: MacLookup = mac_for_ip,
+    on_progress: ProgressCallback | None = _cli_progress,
 ) -> Projector | None:
-    serial = _resolve_serial(client, cfg, serial_arg)
+    def _persist(outcome: ConnectOutcome) -> None:
+        updated = merge_connection_config(
+            cfg,
+            outcome.serial,
+            outcome.device_name,
+            outcome.device_mac,
+        )
+        cfg.clear()
+        cfg.update(updated)
+        save_config(updated, config_file)
+
+    serial = _resolve_serial(
+        client,
+        cfg,
+        serial_arg,
+        scanner=scanner,
+        mac_finder=mac_finder,
+        mac_lookup=mac_lookup,
+        on_progress=on_progress,
+        on_connected=_persist,
+    )
     if serial is None:
         print(
             "Error: no connected projector found. Run 'projector-tuner connect' first.",
@@ -192,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_pair(client, args.address, args.code)
 
     if args.command == "connect":
-        return _cmd_connect(client, cfg, args.address)
+        return _cmd_connect(client, cfg, args.address, host=args.host)
 
     projector = _require_projector(client, cfg, getattr(args, "serial", None))
     if projector is None:

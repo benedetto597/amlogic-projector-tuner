@@ -15,7 +15,7 @@ Many budget Amlogic Android TV projectors apply an audio/video sync buffer (`/sy
 ## Features
 
 - **One-time ADB TLS pairing:** Pair via Android Wireless Debugging's 6-digit pairing code from the GUI (`Pair…` dialog with address and 6-digit validation) or `projector-tuner pair`.
-- **Resilient mDNS discovery & fallback connect:** Queries `adb mdns services` for `_adb-tls-connect._tcp` (up to 3 attempts, 1 s apart), falling back to an already-connected network serial and then to `last_address` saved in user config.
+- **Resilient discovery & no-mDNS fallback connect:** Queries `adb mdns services` for `_adb-tls-connect._tcp` (up to 3 attempts, 1 s apart), falls back to an already-connected network serial and saved `last_address`, then asynchronously scans TLS wireless debugging ports (`30000–49999`) on the known host and finally locates the projector by saved `device_mac` via ping sweep + ARP cache if its DHCP IP changed.
 - **Live projector telemetry:** Runs a single shell probe (`STATUS_SCRIPT`) to read connection state, HDMI resolution and refresh rate (`/sys/class/hdmirx/hdmirx0/info`), optional `gamemode` service state (`init.svc.gamemode`), sync delay in ms, DNR, NR2, and `use_low_latency`. Supports text and `--json` output.
 - **Runtime low-latency tweaks & clean restore:** Applies `dnr_en=N`, `nr2_en=0`, `use_low_latency=0`, and `hdmin_delay_duration=0` in sysfs/RAM without touching flash storage, or restores `dnr_en=Y`, `nr2_en=1`, and `use_low_latency=0`.
 - **Desktop GUI with optional system tray:** Responsive `tkinter`/`ttk` window that runs every ADB operation on a background daemon thread (`root.after` UI marshalling), disables buttons while busy, and minimizes to a Pillow-generated `pystray` tray icon (**Show**, **Connect**, **Apply game tweaks**, **Quit**) when installed.
@@ -89,13 +89,15 @@ sequenceDiagram
 
 ### Connection fallback order
 
-When `ADDRESS` is omitted in `connect` (or via **Discover & Connect** in the GUI), `connect_projector()` resolves the target in order:
+When `ADDRESS` and `--host` are omitted in `connect` (or via **Discover & Connect** in the GUI), `connect_projector()` resolves the target in order:
 
 1. Retry `adb mdns services` for `_adb-tls-connect._tcp` up to 3 times (1 s apart) and connect to the first discovered service.
 2. Reuse an already-connected network serial (`host:port`) from `adb devices` (preferring `last_address` if present; ignoring USB-only serials).
 3. Attempt `adb connect` to `last_address` stored in `config.json`.
+4. Scan open TCP ports (`30000–49999`) asynchronously on the configured `host` / `last_address` IP and try `adb connect host:port` on each open port (first success wins).
+5. If `device_mac` is stored in `config.json` and the previous host yielded no working port, run a `/24` ping sweep + ARP lookup to locate the projector's new IP, scan its TLS ports, and connect.
 
-Status and action commands (`status`, `apply`, `restore`, `service`, `picture-menu`) use `resolve_serial()`, which honors `-s`/`--serial`, then prefers an already-connected device (favoring the active GUI serial or `last_address`), and finally reconnects to `last_address`.
+On any successful connection, `last_address` and `device_mac` (learned automatically from the local ARP cache when missing) are persisted to `config.json`. Status and action commands (`status`, `apply`, `restore`, `service`, `picture-menu`) use `resolve_serial()`, which honors `-s`/`--serial`, prefers an already-connected device or `last_address`, and falls back to the same mDNS, port-scan, and MAC-lookup resolution when needed.
 
 ## Tech stack
 
@@ -119,7 +121,7 @@ Status and action commands (`status`, `apply`, `restore`, `service`, `picture-me
 ### Installation
 
 ```bash
-git clone https://github.com/benedetto597/amlogic-projector-tuner.git
+git clone https://github.com/<owner>/amlogic-projector-tuner.git
 cd amlogic-projector-tuner
 python -m venv .venv
 source .venv/bin/activate          # Windows (PowerShell): .venv\Scripts\Activate.ps1
@@ -179,8 +181,9 @@ projector-tuner discover
 # Pair with a 6-digit Wireless Debugging code
 projector-tuner pair <projector-ip>:<pairing-port> <6-digit-code>
 
-# Auto-discover and connect (or specify host:port explicitly)
+# Auto-discover and connect, scan a specific IP, or specify host:port explicitly
 projector-tuner connect
+projector-tuner connect --host <projector-ip>
 projector-tuner connect <projector-ip>:<connect-port>
 
 # Inspect live projector status (plain text or JSON)
@@ -212,9 +215,48 @@ Local connection state is stored outside the repository in a user-level JSON fil
 |---|---|---|
 | `adb_path` | `string` | Optional explicit path to the `adb` executable (checked before `PATH` and SDK defaults) |
 | `last_address` | `string` | Last successfully connected `host:port` serial, used as a fallback if mDNS is empty |
+| `host` | `string` | Optional fixed projector IP/host to port-scan when `last_address` is unreachable or unset |
 | `device_name` | `string` | mDNS service name captured during discovery, displayed in the GUI and CLI connect output |
+| `device_mac` | `string` | Normalized lowercase MAC (`aa:bb:cc:dd:ee:ff`) learned from the ARP cache to rediscover the projector after a DHCP IP change |
 
 If `adb_path` is not set (and `--adb` is not passed), `find_adb()` checks `PATH`, then `%LOCALAPPDATA%\Android\platform-tools\adb.exe` and `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe` on Windows, or `~/Android/Sdk/platform-tools/adb` on Linux/macOS. Missing or malformed `config.json` files are treated as `{}`.
+
+## Connection troubleshooting
+
+### `adb mdns services` returns nothing (mDNS blocked)
+
+Many home routers isolate or drop multicast/mDNS traffic between 2.4 GHz and 5 GHz Wi-Fi bands (or between Ethernet and Wi-Fi). When mDNS is blocked, `projector-tuner` does not depend on it:
+
+- Once you have paired and connected at least once (or set `"host": "<projector-ip>"` in `config.json`), `projector-tuner connect` and **Discover & Connect** automatically fall back to a bounded asynchronous TCP port scan of `30000–49999` on the projector's IP.
+- You can also scan a known IP directly at any time:
+
+```bash
+projector-tuner connect --host <projector-ip>
+```
+
+### Wireless debugging port changes on every boot
+
+Android Wireless Debugging binds to a random ephemeral TLS port in `30000–49999` whenever the projector reboots or Wi-Fi reconnects. When the saved `last_address` refuses the connection, `projector-tuner` automatically scans the projector's IP, tries each open port in order, and updates `last_address` in `config.json` on success (showing live progress in both the CLI and the GUI status bar).
+
+### Wireless debugging turns off after reboot (`device/adbwifi.*`)
+
+Stock Android resets `adb_wifi_enabled` to `0` on every reboot, so you would otherwise have to open Developer Options and toggle Wireless Debugging manually each time. On builds that support `adb remount`, you can install the optional `device/adbwifi.sh` + `device/adbwifi.rc` init service alongside `gamemode.*`:
+
+```bash
+adb -s <projector-ip>:<connect-port> remount
+adb -s <projector-ip>:<connect-port> push device/adbwifi.sh /vendor/bin/adbwifi.sh
+adb -s <projector-ip>:<connect-port> push device/adbwifi.rc /vendor/etc/init/adbwifi.rc
+adb -s <projector-ip>:<connect-port> shell "chmod 0755 /vendor/bin/adbwifi.sh && chmod 0644 /vendor/etc/init/adbwifi.rc"
+adb -s <projector-ip>:<connect-port> reboot
+```
+
+On boot, `adbwifi` waits up to ~2 minutes for `wlan0` to receive an IPv4 address and then runs `settings put global adb_wifi_enabled 1`. TLS authentication remains enforced: only computers that have previously completed the 6-digit pairing handshake can connect.
+
+### Projector IP changes over DHCP (recommended: DHCP reservation)
+
+When `projector-tuner` connects, it automatically learns the projector's MAC address (`device_mac`) from the local ARP cache and saves it in `config.json`. If DHCP later assigns the projector a new IP on the same `/24` subnet, `projector-tuner` runs a concurrent ping sweep, reads the OS ARP/neighbor table (`arp -a` on Windows, `ip neigh` on Linux) to locate the new IP for `device_mac`, scans its TLS ports, and reconnects.
+
+For the fastest and most reliable reconnects, **configure a static DHCP reservation** for your projector's MAC address in your router settings (and optionally set `"host": "<projector-ip>"` in `config.json`) so the projector always receives the same IP.
 
 ## Optional boot service
 
@@ -249,8 +291,8 @@ adb -s <projector-ip>:<connect-port> reboot
 
 ## Security
 
-- **TLS-authenticated ADB pairing:** Pairing uses Android Wireless Debugging's built-in TLS pairing flow (`adb pair <host:port> <6-digit-code>`). The 6-digit pairing code is ephemeral, never persisted to disk, and only forwarded to the local `adb` binary; `config.json` stores only `adb_path`, `last_address`, and `device_name` outside the repository.
-- **No host shell injection:** `default_runner()` invokes `adb` with an explicit argument list (`subprocess.run(args, ...)` without `shell=True`) and `CREATE_NO_WINDOW` on Windows.
+- **TLS-authenticated ADB pairing:** Pairing uses Android Wireless Debugging's built-in TLS pairing flow (`adb pair <host:port> <6-digit-code>`). The 6-digit pairing code is ephemeral, never persisted to disk, and only forwarded to the local `adb` binary; `config.json` stores only `adb_path`, `last_address`, `host`, `device_name`, and `device_mac` outside the repository.
+- **No host shell injection:** `default_runner()` and `netscan` subprocess calls (`ping`, `arp`/`ip neigh`) invoke executables with explicit argument lists (`subprocess.run(args, ...)` with `shell=False`) and `CREATE_NO_WINDOW` on Windows.
 - **Root ADB shell requirement:** Writing to `/sys/module/aml_media/parameters/*` and `/sys/class/video/hdmin_delay_duration` requires root privileges (often enabled by default on Amlogic `userdebug` projector firmwares). On locked `user` builds, status reads may partially succeed while writes fail harmlessly with exit code `1`. Keep Wireless Debugging restricted to trusted local networks.
 - **Runtime vs. persistent modifications:** `apply` and `restore` modify only volatile sysfs parameters in RAM and never write to flash. Installing the optional `device/` boot service via `adb remount` modifies `/vendor` through an overlay, which can interfere with OTA updates while active.
 - **Tearing guardrail:** Enabling `use_low_latency=1` caused screen tearing on tested units, so the tool only reports its value and explicitly forces `0` in both `apply` and `restore`.
@@ -263,10 +305,11 @@ All ADB interactions go through an injectable `Runner`, so the full suite runs o
 pytest
 ```
 
-The 22 tests across `tests/test_core.py` and `tests_extra/test_connect.py` cover:
+The test suite across `tests/test_core.py`, `tests_extra/test_connect.py`, and `tests_extra/test_netscan.py` covers:
 
 - `adb mdns services` parsing, TLS pairing/connect/disconnect/devices detection, and failure handling.
-- Resilient `connect_projector()` retries (3 attempts, 1 s backoff), connected network-serial reuse, USB-serial skipping, and `last_address` fallback.
+- Resilient `connect_projector()` retries (3 attempts, 1 s backoff), connected network-serial reuse, USB-serial skipping, `last_address` fallback, `port_scan` fallback, `mac_lookup` fallback, and `host` config / `--host` CLI scanning.
+- `netscan` MAC normalization, Windows/Linux ARP table parsing (with broadcast/multicast filtering), bounded async port scanning, ping sweeps, and MAC-to-IP lookup via injectable fakes.
 - `resolve_serial()` precedence and explicit `-s` overrides.
 - `STATUS_SCRIPT` parsing (full, partial, malformed, and zero-resolution HDMI output) and shell script builders.
 - `config.json` roundtrip and corrupt-file recovery.
@@ -280,17 +323,21 @@ amlogic-projector-tuner/
 │   ├── __init__.py          Package version (0.1.0)
 │   ├── __main__.py          Entry point for `python -m projector_tuner`
 │   ├── adb.py               ADB subprocess runner, mDNS discovery, pairing, connect & serial fallbacks
+│   ├── netscan.py           Async TLS port scanner, ARP/neighbor parser, ping sweep & MAC lookup
 │   ├── device.py            Sysfs status probe/parser, tweak/restore/service/menu scripts, Projector class
 │   ├── config.py            Cross-platform user config.json load/save outside the repo
 │   ├── cli.py               argparse CLI (`projector-tuner`) with text and JSON status output
 │   └── gui.py               Tkinter/ttk window, background worker thread, optional pystray tray icon
 ├── device/
+│   ├── adbwifi.rc           Optional Android init service to re-enable wireless ADB on boot
+│   ├── adbwifi.sh           Waits for wlan0 and sets adb_wifi_enabled=1
 │   ├── gamemode.rc          Optional Android init service definition (starts on sys.boot_completed=1)
 │   └── gamemode.sh          Event-driven logcat listener that re-applies low-latency params on HDMI tune
 ├── tests/
 │   └── test_core.py         Core unit tests (mDNS, AdbClient, status parser, scripts, config, headless GUI)
 ├── tests_extra/
-│   └── test_connect.py      Resilient connect retry and serial-resolution fallback tests
+│   ├── test_connect.py      Resilient connect retry and serial-resolution fallback tests
+│   └── test_netscan.py      Port scanner, ARP parser, MAC lookup, and scan/MAC fallback tests
 ├── pyproject.toml           Package metadata, dependencies, `projector-tuner` console script, pytest config
 ├── SPEC.md                  Original v0.1 technical specification
 └── LICENSE                  MIT License

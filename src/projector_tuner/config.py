@@ -10,7 +10,7 @@ from typing import Any
 
 APP_DIR_NAME = "amlogic-projector-tuner"
 CONFIG_FILENAME = "config.json"
-KNOWN_KEYS = ("adb_path", "last_address", "device_name")
+KNOWN_KEYS = ("adb_path", "last_address", "device_name", "device_mac", "host")
 
 
 def config_path() -> Path:

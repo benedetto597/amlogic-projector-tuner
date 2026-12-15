@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from projector_tuner.adb import (
     AdbClient,
+    ConnectOutcome,
     connect_projector,
     find_adb,
     merge_connection_config,
@@ -177,6 +178,9 @@ class _ProjectorApp:
             color = "#b00020" if is_error else "#1f2937"
             self._status_bar_label.configure(foreground=color)
 
+    def _post_progress(self, message: str) -> None:
+        self._post(lambda msg=message: self._set_status_bar(msg, is_error=False))
+
     def _set_busy(self, busy: bool, message: str | None = None) -> None:
         self._busy = busy
         state = "disabled" if busy else "normal"
@@ -213,8 +217,34 @@ class _ProjectorApp:
         adb_path = find_adb(str(configured) if configured else None)
         return AdbClient(adb_path)
 
-    def _resolve_active_serial(self, client: AdbClient) -> str | None:
-        return resolve_serial(client, self._cfg, preferred=self._serial)
+    def _resolve_active_serial(
+        self,
+        client: AdbClient,
+        cfg_snapshot: dict[str, Any],
+        *,
+        allow_scan: bool = True,
+    ) -> tuple[str | None, dict[str, Any]]:
+        updated_cfg = dict(cfg_snapshot)
+
+        def _on_connected(outcome: ConnectOutcome) -> None:
+            nonlocal updated_cfg
+            updated_cfg = merge_connection_config(
+                updated_cfg,
+                outcome.serial,
+                outcome.device_name,
+                outcome.device_mac,
+            )
+            save_config(updated_cfg)
+
+        serial = resolve_serial(
+            client,
+            updated_cfg,
+            preferred=self._serial,
+            allow_scan=allow_scan,
+            on_progress=self._post_progress if allow_scan else None,
+            on_connected=_on_connected,
+        )
+        return serial, updated_cfg
 
     def _run_task(
         self,
@@ -248,16 +278,26 @@ class _ProjectorApp:
         self._set_busy(False)
         on_success(result)
 
-    def _on_initial_check(self) -> None:
-        def work() -> tuple[str | None, Status]:
-            client = self._get_client()
-            serial = self._resolve_active_serial(client)
-            if not serial:
-                return None, Status(connected=False)
-            return serial, Projector(client, serial).status()
+    def _apply_updated_cfg(self, updated: dict[str, Any]) -> None:
+        self._cfg = updated
+        saved_name = updated.get("device_name")
+        self._device_name = saved_name if isinstance(saved_name, str) and saved_name else None
 
-        def done(result: tuple[str | None, Status]) -> None:
-            serial, st = result
+    def _on_initial_check(self) -> None:
+        cfg_snapshot = dict(self._cfg)
+
+        def work() -> tuple[str | None, dict[str, Any], Status]:
+            client = self._get_client()
+            serial, updated = self._resolve_active_serial(
+                client, cfg_snapshot, allow_scan=False
+            )
+            if not serial:
+                return None, updated, Status(connected=False)
+            return serial, updated, Projector(client, serial).status()
+
+        def done(result: tuple[str | None, dict[str, Any], Status]) -> None:
+            serial, updated, st = result
+            self._apply_updated_cfg(updated)
             self._serial = serial if st.connected else None
             self._update_status_panel(st, self._serial)
             if st.connected:
@@ -270,21 +310,27 @@ class _ProjectorApp:
     def _on_discover_connect(self) -> None:
         cfg_snapshot = dict(self._cfg)
 
-        def work() -> tuple[str, str | None, dict[str, Any], Status]:
+        def work() -> tuple[str, dict[str, Any], Status]:
             client = self._get_client()
-            outcome = connect_projector(client, cfg_snapshot)
-            updated = merge_connection_config(cfg_snapshot, outcome.serial, outcome.device_name)
+            outcome = connect_projector(
+                client,
+                cfg_snapshot,
+                on_progress=self._post_progress,
+            )
+            updated = merge_connection_config(
+                cfg_snapshot,
+                outcome.serial,
+                outcome.device_name,
+                outcome.device_mac,
+            )
             save_config(updated)
             st = Projector(client, outcome.serial).status()
-            saved_name = updated.get("device_name")
-            name = saved_name if isinstance(saved_name, str) and saved_name else None
-            return outcome.serial, name, updated, st
+            return outcome.serial, updated, st
 
-        def done(result: tuple[str, str | None, dict[str, Any], Status]) -> None:
-            target, name, updated, st = result
-            self._cfg = updated
+        def done(result: tuple[str, dict[str, Any], Status]) -> None:
+            target, updated, st = result
+            self._apply_updated_cfg(updated)
             self._serial = target if st.connected else None
-            self._device_name = name
             self._update_status_panel(st, target)
             if st.connected:
                 self._set_status_bar(f"Connected to {target}.")
@@ -296,15 +342,18 @@ class _ProjectorApp:
         self._run_task("Discovering and connecting…", work, done)
 
     def _on_refresh(self) -> None:
-        def work() -> tuple[str | None, Status]:
+        cfg_snapshot = dict(self._cfg)
+
+        def work() -> tuple[str | None, dict[str, Any], Status]:
             client = self._get_client()
-            serial = self._resolve_active_serial(client)
+            serial, updated = self._resolve_active_serial(client, cfg_snapshot)
             if not serial:
                 raise RuntimeError("No connected projector. Click 'Discover & Connect' first.")
-            return serial, Projector(client, serial).status()
+            return serial, updated, Projector(client, serial).status()
 
-        def done(result: tuple[str | None, Status]) -> None:
-            serial, st = result
+        def done(result: tuple[str | None, dict[str, Any], Status]) -> None:
+            serial, updated, st = result
+            self._apply_updated_cfg(updated)
             self._serial = serial if st.connected else None
             self._update_status_panel(st, serial)
             if st.connected:
@@ -321,18 +370,21 @@ class _ProjectorApp:
         failure_message: str,
         action: Callable[[Projector], bool],
     ) -> None:
-        def work() -> tuple[str, bool, Status]:
+        cfg_snapshot = dict(self._cfg)
+
+        def work() -> tuple[str, dict[str, Any], bool, Status]:
             client = self._get_client()
-            serial = self._resolve_active_serial(client)
+            serial, updated = self._resolve_active_serial(client, cfg_snapshot)
             if not serial:
                 raise RuntimeError("No connected projector. Click 'Discover & Connect' first.")
             proj = Projector(client, serial)
             ok = action(proj)
             st = proj.status()
-            return serial, ok, st
+            return serial, updated, ok, st
 
-        def done(result: tuple[str, bool, Status]) -> None:
-            serial, ok, st = result
+        def done(result: tuple[str, dict[str, Any], bool, Status]) -> None:
+            serial, updated, ok, st = result
+            self._apply_updated_cfg(updated)
             self._serial = serial if st.connected else None
             self._update_status_panel(st, serial)
             if ok:

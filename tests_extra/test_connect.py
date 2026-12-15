@@ -91,7 +91,14 @@ def test_connect_mdns_on_third_attempt_saves_address_and_name(tmp_path: Path, ca
     sleeps: list[float] = []
     client = AdbClient("adb", runner=runner)
 
-    rc = cli._cmd_connect(client, {}, None, config_file=cfg_file, sleep=sleeps.append)
+    rc = cli._cmd_connect(
+        client,
+        {},
+        None,
+        config_file=cfg_file,
+        sleep=sleeps.append,
+        mac_lookup=lambda _ip: None,
+    )
 
     assert rc == 0
     assert sleeps == [1.0, 1.0]
@@ -119,7 +126,14 @@ def test_connect_falls_back_to_already_connected_network_serial(tmp_path: Path):
     client = AdbClient("adb", runner=runner)
     old_cfg = {"last_address": "192.168.1.50:37001", "device_name": "old-name"}
 
-    rc = cli._cmd_connect(client, old_cfg, None, config_file=cfg_file, sleep=sleeps.append)
+    rc = cli._cmd_connect(
+        client,
+        old_cfg,
+        None,
+        config_file=cfg_file,
+        sleep=sleeps.append,
+        mac_lookup=lambda _ip: None,
+    )
 
     assert rc == 0
     assert sleeps == [1.0, 1.0]
@@ -139,7 +153,14 @@ def test_connect_ignores_usb_only_devices_and_falls_back_to_last_address(tmp_pat
     client = AdbClient("adb", runner=runner)
     cfg = {"last_address": "192.168.1.50:37001", "device_name": "adb-proj-01"}
 
-    rc = cli._cmd_connect(client, cfg, None, config_file=cfg_file, sleep=sleeps.append)
+    rc = cli._cmd_connect(
+        client,
+        cfg,
+        None,
+        config_file=cfg_file,
+        sleep=sleeps.append,
+        mac_lookup=lambda _ip: None,
+    )
 
     assert rc == 0
     assert sleeps == [1.0, 1.0]
@@ -159,7 +180,14 @@ def test_connect_error_when_nothing_found_and_no_last_address(tmp_path: Path, ca
     sleeps: list[float] = []
     client = AdbClient("adb", runner=runner)
 
-    rc = cli._cmd_connect(client, {}, None, config_file=cfg_file, sleep=sleeps.append)
+    rc = cli._cmd_connect(
+        client,
+        {},
+        None,
+        config_file=cfg_file,
+        sleep=sleeps.append,
+        mac_lookup=lambda _ip: None,
+    )
 
     assert rc == 1
     assert sleeps == [1.0, 1.0]
@@ -183,6 +211,8 @@ def test_connect_last_address_failure_returns_error(tmp_path: Path, capsys):
         None,
         config_file=cfg_file,
         sleep=sleeps.append,
+        scanner=lambda _host: [],
+        mac_lookup=lambda _ip: None,
     )
 
     assert rc == 1
@@ -196,7 +226,13 @@ def test_connect_explicit_address_skips_mdns_and_devices():
     })
     client = AdbClient("adb", runner=runner)
 
-    outcome = connect_projector(client, {}, "192.168.1.50:37010", sleep=lambda _: None)
+    outcome = connect_projector(
+        client,
+        {},
+        "192.168.1.50:37010",
+        sleep=lambda _: None,
+        mac_lookup=lambda _ip: None,
+    )
 
     assert outcome == ConnectOutcome(
         serial="192.168.1.50:37010",
@@ -216,7 +252,11 @@ def test_resolve_serial_prefers_connected_device_over_last_address():
     })
     client = AdbClient("adb", runner=runner)
 
-    serial = resolve_serial(client, {"last_address": "192.168.1.50:37001"})
+    serial = resolve_serial(
+        client,
+        {"last_address": "192.168.1.50:37001"},
+        mac_lookup=lambda _ip: None,
+    )
 
     assert serial == "192.168.1.50:37009"
     assert not any(call[1] == "connect" for call in runner.calls)
@@ -229,7 +269,11 @@ def test_resolve_serial_falls_back_to_last_address_when_no_connected_devices():
     })
     client = AdbClient("adb", runner=runner)
 
-    serial = resolve_serial(client, {"last_address": "192.168.1.50:37001"})
+    serial = resolve_serial(
+        client,
+        {"last_address": "192.168.1.50:37001"},
+        mac_lookup=lambda _ip: None,
+    )
 
     assert serial == "192.168.1.50:37001"
     assert ["adb", "connect", "192.168.1.50:37001"] in runner.calls
@@ -242,7 +286,15 @@ def test_resolve_serial_returns_none_when_last_address_unreachable():
     })
     client = AdbClient("adb", runner=runner)
 
-    assert resolve_serial(client, {"last_address": "192.168.1.50:37001"}) is None
+    assert (
+        resolve_serial(
+            client,
+            {"last_address": "192.168.1.50:37001"},
+            scanner=lambda _host: [],
+            mac_lookup=lambda _ip: None,
+        )
+        is None
+    )
 
 
 def test_resolve_serial_explicit_overrides_everything():
