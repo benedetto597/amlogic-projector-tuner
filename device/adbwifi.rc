@@ -1,0 +1,9 @@
+service adbwifi /system/bin/sh /vendor/bin/adbwifi.sh
+    class late_start
+    user root
+    group root
+    disabled
+    oneshot
+
+on property:sys.boot_completed=1
+    start adbwifi
