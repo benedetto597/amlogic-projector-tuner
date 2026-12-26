@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Callable
 from dataclasses import asdict
 import json
+import logging
 from pathlib import Path
 import sys
 import time
@@ -28,7 +29,15 @@ from projector_tuner.adb import (
 )
 from projector_tuner.config import load_config, save_config
 from projector_tuner.device import Projector, Status
+from projector_tuner.logsetup import redact, setup_logging
 from projector_tuner.netscan import find_ip_by_mac, mac_for_ip, scan_open_ports
+
+logger = logging.getLogger(__name__)
+
+
+def _error(message: str) -> None:
+    logger.warning("%s", redact(message))
+    print(message, file=sys.stderr)
 
 
 def _cli_progress(message: str) -> None:
@@ -156,7 +165,7 @@ def _cmd_pair(client: AdbClient, address: str, code: str) -> int:
     if client.pair(address, code):
         print(f"Paired with {address}.")
         return 0
-    print(f"Error: failed to pair with {address}. Check address and 6-digit code.", file=sys.stderr)
+    _error(f"Error: failed to pair with {address}. Check address and 6-digit code.")
     return 1
 
 
@@ -174,7 +183,7 @@ def _cmd_connect(
     on_progress: ProgressCallback | None = _cli_progress,
 ) -> int:
     if address is not None and host is not None:
-        print("Error: specify either ADDRESS or --host, not both.", file=sys.stderr)
+        _error("Error: specify either ADDRESS or --host, not both.")
         return 1
 
     try:
@@ -190,7 +199,7 @@ def _cmd_connect(
             on_progress=on_progress,
         )
     except RuntimeError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _error(f"Error: {exc}")
         return 1
 
     updated = merge_connection_config(
@@ -239,9 +248,8 @@ def _require_projector(
         on_connected=_persist,
     )
     if serial is None:
-        print(
-            "Error: no connected projector found. Run 'projector-tuner connect' first.",
-            file=sys.stderr,
+        _error(
+            "Error: no connected projector found. Run 'projector-tuner connect' first."
         )
         return None
     return Projector(client, serial)
@@ -249,6 +257,7 @@ def _require_projector(
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. Returns 0 on success, 1 on failure."""
+    setup_logging()
     parser = _build_parser()
     args = parser.parse_args(argv)
 
@@ -262,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         client = _make_client(cfg, args.adb)
     except AdbNotFound as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _error(f"Error: {exc}")
         return 1
 
     if args.command == "discover":
@@ -290,14 +299,14 @@ def main(argv: list[str] | None = None) -> int:
         if projector.apply_tweaks():
             print("Applied low-latency game tweaks.")
             return 0
-        print("Error: failed to apply game tweaks (root ADB shell required).", file=sys.stderr)
+        _error("Error: failed to apply game tweaks (root ADB shell required).")
         return 1
 
     if args.command == "restore":
         if projector.restore_defaults():
             print("Restored default parameters.")
             return 0
-        print("Error: failed to restore defaults.", file=sys.stderr)
+        _error("Error: failed to restore defaults.")
         return 1
 
     if args.command == "service":
@@ -305,14 +314,14 @@ def main(argv: list[str] | None = None) -> int:
         if projector.service(action):
             print(f"Service gamemode: {action} requested.")
             return 0
-        print(f"Error: failed to {action} gamemode service.", file=sys.stderr)
+        _error(f"Error: failed to {action} gamemode service.")
         return 1
 
     if args.command == "picture-menu":
         if projector.open_picture_menu():
             print("Opened picture mode menu on projector.")
             return 0
-        print("Error: failed to open picture mode menu.", file=sys.stderr)
+        _error("Error: failed to open picture mode menu.")
         return 1
 
     parser.print_help()

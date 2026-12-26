@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Literal
 
-from projector_tuner.adb import AdbClient
+from projector_tuner.adb import AdbClient, RunResult
+from projector_tuner.logsetup import redact
+
+logger = logging.getLogger(__name__)
 
 _AML_PARAMS = "/sys/module/aml_media/parameters"
 _HDMIN_DELAY = "/sys/class/video/hdmin_delay_duration"
@@ -161,20 +165,32 @@ class Projector:
         self.client = client
         self.serial = serial
 
+    def _run_shell(self, operation: str, script: str) -> RunResult:
+        res = self.client.shell(self.serial, script)
+        if res.returncode != 0:
+            err = redact(res.stderr.strip())[:200]
+            logger.warning(
+                "Projector %s failed (exit %d): %s",
+                operation,
+                res.returncode,
+                err,
+            )
+        return res
+
     def status(self) -> Status:
-        res = self.client.shell(self.serial, STATUS_SCRIPT)
+        res = self._run_shell("status", STATUS_SCRIPT)
         if res.returncode != 0:
             return Status(connected=False)
         return parse_status(res.stdout)
 
     def apply_tweaks(self) -> bool:
-        return self.client.shell(self.serial, apply_tweaks_script()).returncode == 0
+        return self._run_shell("apply_tweaks", apply_tweaks_script()).returncode == 0
 
     def restore_defaults(self) -> bool:
-        return self.client.shell(self.serial, restore_defaults_script()).returncode == 0
+        return self._run_shell("restore_defaults", restore_defaults_script()).returncode == 0
 
     def service(self, action: Literal["start", "stop"]) -> bool:
-        return self.client.shell(self.serial, service_script(action)).returncode == 0
+        return self._run_shell(f"service {action}", service_script(action)).returncode == 0
 
     def open_picture_menu(self) -> bool:
-        return self.client.shell(self.serial, open_picture_menu_script()).returncode == 0
+        return self._run_shell("open_picture_menu", open_picture_menu_script()).returncode == 0

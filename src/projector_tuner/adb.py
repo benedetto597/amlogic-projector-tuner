@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -12,6 +13,7 @@ import sys
 import time
 from typing import Any, Literal
 
+from projector_tuner.logsetup import redact
 from projector_tuner.netscan import (
     extract_host,
     find_ip_by_mac,
@@ -20,6 +22,8 @@ from projector_tuner.netscan import (
     normalize_mac,
     scan_open_ports,
 )
+
+logger = logging.getLogger(__name__)
 
 TLS_CONNECT_SERVICE = "_adb-tls-connect._tcp"
 TLS_PAIRING_SERVICE = "_adb-tls-pairing._tcp"
@@ -50,6 +54,17 @@ class RunResult:
 Runner = Callable[[list[str], float], RunResult]
 
 
+def _adb_verb(args: list[str]) -> str:
+    """Return the adb subcommand verb from an argv list, skipping '-s SERIAL'."""
+    idx = 1
+    while idx < len(args):
+        if args[idx] == "-s":
+            idx += 2
+            continue
+        return args[idx]
+    return "adb"
+
+
 def default_runner(args: list[str], timeout: float) -> RunResult:
     """Execute a command via subprocess without a shell."""
     kwargs: dict[str, object] = {}
@@ -66,6 +81,7 @@ def default_runner(args: list[str], timeout: float) -> RunResult:
             **kwargs,  # type: ignore[arg-type]
         )
     except subprocess.TimeoutExpired:
+        logger.warning("adb %s timed out after %.1fs", _adb_verb(args), timeout)
         return RunResult(124, "", "timeout")
     return RunResult(proc.returncode, proc.stdout, proc.stderr)
 
@@ -294,7 +310,8 @@ def _learn_mac(
         return None
     try:
         return mac_lookup(ip)
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.warning("MAC lookup failed: %s", redact(str(exc)))
         return None
 
 

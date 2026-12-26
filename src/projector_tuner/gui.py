@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
+import subprocess
 import threading
 from typing import Any, Literal
 
 from projector_tuner.adb import (
     AdbClient,
+    AdbNotFound,
     ConnectOutcome,
     connect_projector,
     find_adb,
@@ -16,6 +19,18 @@ from projector_tuner.adb import (
 )
 from projector_tuner.config import load_config, save_config
 from projector_tuner.device import Projector, Status
+from projector_tuner.logsetup import redact, setup_logging
+
+logger = logging.getLogger(__name__)
+
+
+def _tcl_error_types() -> tuple[type[BaseException], ...]:
+    """Return (tkinter.TclError,) lazily without requiring a display at import time."""
+    try:
+        import tkinter
+    except ImportError:
+        return ()
+    return (tkinter.TclError,)
 
 
 def _format_bool(value: bool | None, true_text: str = "On", false_text: str = "Off") -> str:
@@ -50,18 +65,22 @@ def _start_tray_icon(
         image = _build_tray_image()
     except ImportError:
         return None
+    except Exception:
+        logger.exception("Failed to initialize system tray dependencies")
+        return None
 
-    menu = pystray.Menu(
-        pystray.MenuItem("Show", lambda _icon, _item: on_show(), default=True),
-        pystray.MenuItem("Connect", lambda _icon, _item: on_connect()),
-        pystray.MenuItem("Apply game tweaks", lambda _icon, _item: on_apply()),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Quit", lambda _icon, _item: on_quit()),
-    )
-    icon = pystray.Icon("amlogic-projector-tuner", image, "Amlogic Projector Tuner", menu)
     try:
+        menu = pystray.Menu(
+            pystray.MenuItem("Show", lambda _icon, _item: on_show(), default=True),
+            pystray.MenuItem("Connect", lambda _icon, _item: on_connect()),
+            pystray.MenuItem("Apply game tweaks", lambda _icon, _item: on_apply()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit", lambda _icon, _item: on_quit()),
+        )
+        icon = pystray.Icon("amlogic-projector-tuner", image, "Amlogic Projector Tuner", menu)
         icon.run_detached()
     except Exception:
+        logger.exception("Failed to start system tray icon")
         return None
     return icon
 
@@ -76,6 +95,7 @@ class _ProjectorApp:
         self._tk = tk
         self._ttk = ttk
         self.root = root
+        self.root.report_callback_exception = self._report_tk_exception
         self.root.title("Amlogic Projector Tuner")
         self.root.resizable(False, False)
 
@@ -164,12 +184,23 @@ class _ProjectorApp:
         )
         self._status_bar_label.grid(row=3, column=0, sticky="ew")
 
+    def _report_tk_exception(
+        self,
+        exc_type: type[BaseException],
+        exc_value: BaseException,
+        exc_tb: Any,
+    ) -> None:
+        logger.error(
+            "Unhandled Tk callback exception",
+            exc_info=(exc_type, exc_value, exc_tb),
+        )
+
     def _post(self, callback: Callable[[], None]) -> None:
         if self._closing:
             return
         try:
             self.root.after(0, callback)
-        except Exception:
+        except (RuntimeError, *_tcl_error_types()):
             pass
 
     def _set_status_bar(self, message: str, *, is_error: bool = False) -> None:
@@ -259,7 +290,11 @@ class _ProjectorApp:
         def target() -> None:
             try:
                 result = worker()
+            except (AdbNotFound, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                logger.warning("Background task failed (%s): %s", type(exc).__name__, redact(str(exc)))
+                self._post(lambda err=exc: self._finish_error(err))
             except Exception as exc:
+                logger.exception("Unexpected error in background task")
                 self._post(lambda err=exc: self._finish_error(err))
             else:
                 self._post(lambda res=result: self._finish_success(res, on_success))
@@ -390,6 +425,7 @@ class _ProjectorApp:
             if ok:
                 self._set_status_bar(success_message)
             else:
+                logger.warning("%s", failure_message)
                 self._set_status_bar(failure_message, is_error=True)
 
         self._run_task(busy_message, work, done)
@@ -497,6 +533,7 @@ class _ProjectorApp:
                     f"Paired with {address}. Click 'Discover & Connect' to connect."
                 )
             else:
+                logger.warning("Pairing failed")
                 self._set_status_bar(
                     f"Pairing with {address} failed. Verify address and 6-digit code.",
                     is_error=True,
@@ -525,16 +562,17 @@ class _ProjectorApp:
             try:
                 self._tray_icon.stop()
             except Exception:
-                pass
+                logger.exception("Failed to stop system tray icon")
             self._tray_icon = None
         try:
             self.root.destroy()
-        except Exception:
+        except _tcl_error_types():
             pass
 
 
 def run_gui() -> None:
     """Launch the Amlogic Projector Tuner desktop window."""
+    setup_logging()
     import tkinter as tk
 
     root = tk.Tk()
