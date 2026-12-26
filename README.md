@@ -134,6 +134,20 @@ For development and running the test suite:
 pip install -e ".[dev]"
 ```
 
+### Windows executables
+
+Two standalone one-file Windows executables can be built locally with PyInstaller:
+
+```bash
+pip install ".[build]"
+python scripts/build_exe.py
+```
+
+This produces `dist/projector-tuner.exe` (console CLI) and `dist/projector-tuner-gui.exe` (windowed tray GUI). Both executables are also built on every GitHub Actions CI run and uploaded as the `projector-tuner-windows` workflow artifact.
+
+- Android Platform-Tools (`adb`) is still required separately on `PATH`, in standard SDK folders, or via `adb_path` in `config.json`.
+- The executables are unsigned, so Windows SmartScreen may display a warning on first launch.
+
 ### Enable Wireless Debugging on the projector
 
 Many Android TV projectors hide stock Android Developer Options behind a custom launcher:
@@ -221,6 +235,15 @@ Local connection state is stored outside the repository in a user-level JSON fil
 
 If `adb_path` is not set (and `--adb` is not passed), `find_adb()` checks `PATH`, then `%LOCALAPPDATA%\Android\platform-tools\adb.exe` and `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe` on Windows, or `~/Android/Sdk/platform-tools/adb` on Linux/macOS. Missing or malformed `config.json` files are treated as `{}`.
 
+## Error log
+
+Warnings, failed ADB commands, and uncaught exceptions are written to a rotating UTF-8 log file next to `config.json` (created on first logged event):
+
+- **Windows:** `%APPDATA%\amlogic-projector-tuner\projector-tuner.log`
+- **Linux / macOS:** `~/.config/amlogic-projector-tuner/projector-tuner.log`
+
+The log rotates at **256 KiB** (`256 * 1024` bytes) and keeps up to **2** backup files (`projector-tuner.log.1`, `projector-tuner.log.2`). Before anything is written—including tracebacks—the formatter redacts MAC addresses, IPv4 (with optional `:port`) and IPv6 addresses, `adb-*` mDNS/device names, ADB `-s`/device serials, standalone 6-digit pairing codes, and user names in home paths (`C:\Users\...`, `/home/...`, `/Users/...`). Redaction is best-effort, so review the log before sharing it publicly.
+
 ## Connection troubleshooting
 
 ### `adb mdns services` returns nothing (mDNS blocked)
@@ -305,7 +328,7 @@ All ADB interactions go through an injectable `Runner`, so the full suite runs o
 pytest
 ```
 
-The test suite across `tests/test_core.py`, `tests_extra/test_connect.py`, and `tests_extra/test_netscan.py` covers:
+The test suite across `tests/test_core.py`, `tests_extra/test_connect.py`, `tests_extra/test_netscan.py`, `tests_extra/test_logging.py`, and `tests_extra/test_errors.py` covers:
 
 - `adb mdns services` parsing, TLS pairing/connect/disconnect/devices detection, and failure handling.
 - Resilient `connect_projector()` retries (3 attempts, 1 s backoff), connected network-serial reuse, USB-serial skipping, `last_address` fallback, `port_scan` fallback, `mac_lookup` fallback, and `host` config / `--host` CLI scanning.
@@ -313,12 +336,18 @@ The test suite across `tests/test_core.py`, `tests_extra/test_connect.py`, and `
 - `resolve_serial()` precedence and explicit `-s` overrides.
 - `STATUS_SCRIPT` parsing (full, partial, malformed, and zero-resolution HDMI output) and shell script builders.
 - `config.json` roundtrip and corrupt-file recovery.
+- Redacted rotating log formatting (messages and tracebacks), size bounds, idempotent setup, uncaught `sys`/`threading` exception hooks, and unusable-path fallback.
+- Concrete exception handling across ADB timeouts, MAC lookup, GUI worker/teardown/tray boundaries, and an AST check forbidding silent broad `except` handlers.
 - Headless importability of `projector_tuner.gui` without an active display.
 
 ## Project structure
 
 ```text
 amlogic-projector-tuner/
+├── .github/workflows/
+│   └── ci.yml               GitHub Actions CI (pytest on Python 3.11/3.13 + PyInstaller build artifact)
+├── scripts/
+│   └── build_exe.py         PyInstaller build script for projector-tuner.exe and projector-tuner-gui.exe
 ├── src/projector_tuner/
 │   ├── __init__.py          Package version (0.1.0)
 │   ├── __main__.py          Entry point for `python -m projector_tuner`
@@ -326,6 +355,7 @@ amlogic-projector-tuner/
 │   ├── netscan.py           Async TLS port scanner, ARP/neighbor parser, ping sweep & MAC lookup
 │   ├── device.py            Sysfs status probe/parser, tweak/restore/service/menu scripts, Projector class
 │   ├── config.py            Cross-platform user config.json load/save outside the repo
+│   ├── logsetup.py          Redacted rotating file logger and uncaught exception hooks
 │   ├── cli.py               argparse CLI (`projector-tuner`) with text and JSON status output
 │   └── gui.py               Tkinter/ttk window, background worker thread, optional pystray tray icon
 ├── device/
@@ -333,11 +363,14 @@ amlogic-projector-tuner/
 │   ├── adbwifi.sh           Waits for wlan0 and sets adb_wifi_enabled=1
 │   ├── gamemode.rc          Optional Android init service definition (starts on sys.boot_completed=1)
 │   └── gamemode.sh          Event-driven logcat listener that re-applies low-latency params on HDMI tune
+├── conftest.py              Test guard: no real processes, connections or user files
 ├── tests/
 │   └── test_core.py         Core unit tests (mDNS, AdbClient, status parser, scripts, config, headless GUI)
 ├── tests_extra/
 │   ├── test_connect.py      Resilient connect retry and serial-resolution fallback tests
-│   └── test_netscan.py      Port scanner, ARP parser, MAC lookup, and scan/MAC fallback tests
+│   ├── test_netscan.py      Port scanner, ARP parser, MAC lookup, and scan/MAC fallback tests
+│   ├── test_logging.py      Redaction, rotating file log bounds, idempotency, and CLI error logging tests
+│   └── test_errors.py       Concrete exception boundaries, GUI worker/tray logging, and AST except guard
 ├── pyproject.toml           Package metadata, dependencies, `projector-tuner` console script, pytest config
 ├── SPEC.md                  Original v0.1 technical specification
 └── LICENSE                  MIT License
@@ -345,9 +378,7 @@ amlogic-projector-tuner/
 
 ## Roadmap
 
-- Add a GitHub Actions CI workflow running `pytest` across Python 3.11–3.13 on Windows and Linux.
 - Support selecting among multiple discovered projectors in the GUI when more than one `_adb-tls-connect._tcp` device is on the LAN.
-- Package a standalone Windows executable (PyInstaller / Nuitka) with optional bundled `adb` detection wizard.
 
 ## License
 

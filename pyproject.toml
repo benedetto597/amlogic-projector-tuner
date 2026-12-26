@@ -13,6 +13,7 @@ dependencies = ["pystray>=0.19", "Pillow>=10"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+build = ["pyinstaller>=6.10"]
 
 [project.scripts]
 projector-tuner = "projector_tuner.cli:main"

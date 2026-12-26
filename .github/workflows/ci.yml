@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package and dev dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Run test suite
+        run: python -m pytest
+
+  build:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install package and build dependencies
+        run: python -m pip install ".[build]"
+      - name: Build Windows executables
+        run: python scripts/build_exe.py
+      - name: Smoke test CLI executable
+        run: dist\projector-tuner.exe --version
+      - name: Upload Windows executables
+        uses: actions/upload-artifact@v7
+        with:
+          name: projector-tuner-windows
+          path: |
+            dist/projector-tuner.exe
+            dist/projector-tuner-gui.exe
+          if-no-files-found: error
